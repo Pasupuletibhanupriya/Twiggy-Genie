@@ -1,0 +1,382 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Twiggy Genie — AI Food Delivery Assistant</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 2c1.5 2.5 4 4.2 4 7.5a4 4 0 1 1-8 0C8 6.2 10.5 4.5 12 2z" />
+              <path d="M5 17h14l-1.2 3.2a2 2 0 0 1-1.9 1.3H8.1a2 2 0 0 1-1.9-1.3L5 17z" />
+              <path d="M4 17h16" />
+            </svg>
+          </div>
+          <div>
+            <div class="brand-name">Twiggy Genie</div>
+            <div class="brand-sub">Safety-First AI Food Concierge</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="topbar-center">
+        <button id="headerProfileBtn" class="profile-pill" type="button" title="Edit dietary profile & address">
+          <span class="pill-dot"></span>
+          <span id="headerCityLabel">Bengaluru</span>
+          <span class="pill-sep">•</span>
+          <span id="headerDietLabel">Veg</span>
+          <span class="pill-sep">•</span>
+          <span id="headerAllergenLabel">No allergies</span>
+        </button>
+      </div>
+
+      <div class="topbar-right">
+        <div id="llmStatusPill" class="llm-pill llm-loading" title="Backend LLM provider status">
+          <span class="status-dot"></span>
+          <span id="llmStatusText">Checking LLM…</span>
+        </div>
+        <button id="mobileCartBtn" class="btn btn-primary cart-toggle-btn" type="button">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="9" cy="21" r="1" /><circle cx="20" cy="21" r="1" />
+            <path d="M1 1h4l2.7 13.4a2 2 0 0 0 2 1.6h9.7a2 2 0 0 0 2-1.6L23 6H6" />
+          </svg>
+          <span>Cart</span>
+          <span id="mobileCartBadge" class="badge-count">0</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main 3-Column Dashboard -->
+    <div class="dashboard">
+      <!-- Left Navigation & Profile Summary Rail -->
+      <aside class="sidebar-left">
+        <nav class="nav-list" aria-label="Main navigation">
+          <button class="nav-item active" data-view="chat" type="button">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+            </svg>
+            <span>Genie Chat</span>
+          </button>
+          <button class="nav-item" data-view="explore" type="button">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="11" cy="11" r="8" /><path d="m21 21-4.3-4.3" />
+            </svg>
+            <span>Explore Menu</span>
+          </button>
+          <button class="nav-item" data-view="orders" type="button">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M9 11l3 3L22 4" />
+              <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" />
+            </svg>
+            <span>Orders</span>
+            <span id="navOrdersCount" class="nav-badge hidden">0</span>
+          </button>
+        </nav>
+
+        <section class="card profile-summary-card">
+          <div class="card-head">
+            <h3>Your Safety Profile</h3>
+            <button id="editProfileBtn" class="btn-link" type="button">Edit</button>
+          </div>
+          <dl class="profile-dl">
+            <div><dt>City</dt><dd id="profCity">Bengaluru</dd></div>
+            <div><dt>Diet</dt><dd id="profDiet">Vegetarian</dd></div>
+            <div><dt>Allergens</dt><dd id="profAllergens">None</dd></div>
+            <div><dt>Budget</dt><dd id="profBudget">Not set</dd></div>
+            <div><dt>Address</dt><dd id="profAddress" class="truncate">Not set</dd></div>
+          </dl>
+          <div class="safety-note">
+            All diet, allergen, open-status &amp; order confirmation rules are enforced deterministically on the backend.
+          </div>
+        </section>
+
+        <section class="card session-card">
+          <div class="card-head">
+            <h3>Session</h3>
+            <button id="newSessionBtn" class="btn-link" type="button">New</button>
+          </div>
+          <div class="mono-id" id="sessionIdDisplay">—</div>
+        </section>
+      </aside>
+
+      <!-- Center Main Workspace -->
+      <main class="main-workspace">
+        <!-- VIEW: CHAT -->
+        <section id="view-chat" class="view active">
+          <div id="groqBanner" class="notice-banner hidden">
+            <div>
+              <strong>Groq API key not configured yet.</strong>
+              Add your rotated <code>GROQ_API_KEY</code> to local <code>.env</code> and restart the server to enable AI chat.
+              You can still browse real restaurants, menus, cart, preview, confirm, and track orders right now!
+            </div>
+          </div>
+
+          <div class="chat-panel card">
+            <div class="chat-header">
+              <div>
+                <h1>Chat with Twiggy Genie</h1>
+                <p class="muted">Grounded in real restaurant &amp; dish data via Groq + backend MCP tools.</p>
+              </div>
+              <button id="clearChatBtn" class="btn btn-ghost btn-sm" type="button">Reset Chat</button>
+            </div>
+
+            <div id="chatMessages" class="chat-messages">
+              <!-- Welcome message rendered by JS -->
+            </div>
+
+            <div class="prompt-chips" id="promptChips">
+              <button class="chip" type="button" data-prompt="Find spicy vegetarian dishes under 350">Spicy veg under ₹350</button>
+              <button class="chip" type="button" data-prompt="Show me open restaurants in my city">Open restaurants</button>
+              <button class="chip" type="button" data-prompt="Make it two">Make it two</button>
+              <button class="chip" type="button" data-prompt="Replace paneer with something less spicy">Less spicy alternative</button>
+              <button class="chip" type="button" data-prompt="Prepare my order for confirmation">Preview my order</button>
+            </div>
+
+            <form id="chatForm" class="chat-composer" autocomplete="off">
+              <input
+                id="chatInput"
+                type="text"
+                placeholder="Ask for cravings, spice level, Jain food, budget, or say 'make it two'…"
+                maxlength="2000"
+                required
+              />
+              <button id="chatSendBtn" class="btn btn-primary" type="submit">
+                <span>Send</span>
+                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <line x1="22" y1="2" x2="11" y2="13" />
+                  <polygon points="22 2 15 22 11 13 2 9 22 2" />
+                </svg>
+              </button>
+            </form>
+          </div>
+        </section>
+
+        <!-- VIEW: EXPLORE MENU -->
+        <section id="view-explore" class="view">
+          <div class="explore-toolbar card">
+            <div class="filter-group">
+              <label for="filterCity">City</label>
+              <select id="filterCity">
+                <option value="">All cities</option>
+                <option value="Bengaluru">Bengaluru</option>
+                <option value="Mumbai">Mumbai</option>
+                <option value="Delhi">Delhi</option>
+                <option value="Hyderabad">Hyderabad</option>
+                <option value="Chennai">Chennai</option>
+                <option value="Pune">Pune</option>
+              </select>
+            </div>
+            <div class="filter-group">
+              <label for="filterCuisine">Cuisine</label>
+              <select id="filterCuisine">
+                <option value="">All cuisines</option>
+                <option value="South Indian">South Indian</option>
+                <option value="North Indian">North Indian</option>
+                <option value="Chinese">Chinese</option>
+                <option value="Biryani">Biryani</option>
+                <option value="Street Food">Street Food</option>
+                <option value="Healthy">Healthy</option>
+                <option value="Desserts">Desserts</option>
+                <option value="Seafood">Seafood</option>
+              </select>
+            </div>
+            <div class="filter-group grow">
+              <label for="filterQuery">Search</label>
+              <input id="filterQuery" type="search" placeholder="Search restaurant name…" />
+            </div>
+            <label class="checkbox-inline">
+              <input id="filterOpenOnly" type="checkbox" checked />
+              <span>Open only</span>
+            </label>
+            <button id="applyFiltersBtn" class="btn btn-primary" type="button">Search</button>
+          </div>
+
+          <div id="exploreMeta" class="explore-meta muted"></div>
+          <div id="restaurantsGrid" class="restaurants-grid"></div>
+        </section>
+
+        <!-- VIEW: ORDERS -->
+        <section id="view-orders" class="view">
+          <div class="card orders-lookup-card">
+            <div>
+              <h2>Track or Manage an Order</h2>
+              <p class="muted">Lifecycle: <code>PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED</code></p>
+            </div>
+            <form id="trackOrderForm" class="track-form">
+              <input id="trackOrderInput" type="text" placeholder="Enter Order ID (e.g. ORD-XXXXXXXXXX)" />
+              <button class="btn btn-primary" type="submit">Track Order</button>
+            </form>
+          </div>
+
+          <div id="activeOrderContainer"></div>
+          <div id="recentOrdersSection" class="recent-orders"></div>
+        </section>
+      </main>
+
+      <!-- Right Sticky Cart Panel -->
+      <aside id="cartPanel" class="sidebar-right">
+        <div class="cart-card card">
+          <div class="cart-header">
+            <div>
+              <h2>Your Cart</h2>
+              <div id="cartRestaurantMeta" class="muted small">Empty cart</div>
+            </div>
+            <div class="cart-header-actions">
+              <button id="clearCartBtn" class="btn-link danger hidden" type="button">Clear</button>
+              <button id="closeCartDrawerBtn" class="icon-btn mobile-only" type="button" aria-label="Close cart">✕</button>
+            </div>
+          </div>
+
+          <div id="cartWarnings" class="cart-warnings"></div>
+
+          <div id="cartItemsContainer" class="cart-items">
+            <!-- Rendered by JS -->
+          </div>
+
+          <div class="cart-totals">
+            <div class="total-row">
+              <span>Subtotal</span>
+              <span id="cartSubtotal">₹0</span>
+            </div>
+            <div class="total-row">
+              <span>Delivery charge</span>
+              <span id="cartDeliveryFee" class="muted">₹0 · Included</span>
+            </div>
+            <div class="total-row grand">
+              <span>Total</span>
+              <span id="cartTotal">₹0</span>
+            </div>
+          </div>
+
+          <button id="previewOrderBtn" class="btn btn-primary btn-block" type="button" disabled>
+            Preview Order &amp; Confirm
+          </button>
+          <p class="cart-footnote">Orders are never placed automatically. Explicit confirmation is always required.</p>
+        </div>
+
+        <div id="miniOrderTracker" class="card mini-tracker hidden"></div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- Backdrop for mobile drawer -->
+  <div id="drawerBackdrop" class="backdrop hidden"></div>
+
+  <!-- Profile Modal -->
+  <div id="profileModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="profileModalTitle">
+    <div class="modal-content">
+      <div class="modal-head">
+        <h2 id="profileModalTitle">Safety Profile &amp; Delivery Address</h2>
+        <button class="icon-btn" data-close-modal="profileModal" type="button" aria-label="Close">✕</button>
+      </div>
+      <form id="profileForm" class="modal-body">
+        <div class="form-grid">
+          <div class="field">
+            <label for="profInputCity">City</label>
+            <select id="profInputCity" required>
+              <option value="">Select city…</option>
+              <option value="Bengaluru">Bengaluru</option>
+              <option value="Mumbai">Mumbai</option>
+              <option value="Delhi">Delhi</option>
+              <option value="Hyderabad">Hyderabad</option>
+              <option value="Chennai">Chennai</option>
+              <option value="Pune">Pune</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="profInputDiet">Dietary Preference</label>
+            <select id="profInputDiet" required>
+              <option value="veg">Vegetarian</option>
+              <option value="jain">Jain</option>
+              <option value="eggetarian">Eggetarian</option>
+              <option value="nonveg">Non-Vegetarian</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="field">
+          <label>Allergens to Exclude (hard-blocked by backend)</label>
+          <div id="allergenCheckboxes" class="allergen-grid">
+            <label class="allergen-chip"><input type="checkbox" value="peanut" /> Peanut</label>
+            <label class="allergen-chip"><input type="checkbox" value="dairy" /> Dairy</label>
+            <label class="allergen-chip"><input type="checkbox" value="gluten" /> Gluten</label>
+            <label class="allergen-chip"><input type="checkbox" value="soy" /> Soy</label>
+            <label class="allergen-chip"><input type="checkbox" value="tree_nut" /> Tree Nut</label>
+            <label class="allergen-chip"><input type="checkbox" value="egg" /> Egg</label>
+            <label class="allergen-chip"><input type="checkbox" value="shellfish" /> Shellfish</label>
+          </div>
+        </div>
+
+        <div class="form-grid">
+          <div class="field">
+            <label for="profInputBudget">Budget Limit (₹)</label>
+            <input id="profInputBudget" type="number" min="0" step="50" placeholder="e.g. 500" />
+          </div>
+          <div class="field">
+            <label for="profInputAddress">Delivery Address</label>
+            <input id="profInputAddress" type="text" placeholder="e.g. Indiranagar, Bengaluru" />
+          </div>
+        </div>
+
+        <div class="modal-actions">
+          <button class="btn btn-ghost" data-close-modal="profileModal" type="button">Cancel</button>
+          <button class="btn btn-primary" type="submit">Save Profile</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Restaurant Menu Modal -->
+  <div id="menuModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="menuModalTitle">
+    <div class="modal-content modal-lg">
+      <div class="modal-head">
+        <div>
+          <h2 id="menuModalTitle">Restaurant Menu</h2>
+          <p id="menuModalSubtitle" class="muted small"></p>
+        </div>
+        <button class="icon-btn" data-close-modal="menuModal" type="button" aria-label="Close">✕</button>
+      </div>
+      <div id="menuModalBanner" class="menu-banner hidden"></div>
+      <div id="menuModalBody" class="modal-body menu-dishes-grid"></div>
+    </div>
+  </div>
+
+  <!-- Order Preview & Explicit Confirmation Modal -->
+  <div id="previewModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="previewModalTitle">
+    <div class="modal-content">
+      <div class="modal-head">
+        <div>
+          <h2 id="previewModalTitle">Confirm Your Order</h2>
+          <p class="muted small">Review every detail before placing your order.</p>
+        </div>
+        <button class="icon-btn" data-close-modal="previewModal" type="button" aria-label="Close">✕</button>
+      </div>
+      <div id="previewModalBody" class="modal-body"></div>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" data-close-modal="previewModal" type="button">Back to Cart</button>
+        <button id="confirmPlaceOrderBtn" class="btn btn-primary" type="button" disabled>
+          Confirm &amp; Place Order
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
