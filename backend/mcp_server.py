@@ -51,7 +51,10 @@ MCP_EIGHT_TOOL_SCHEMAS: list[dict[str, Any]] = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "city": {"type": "string", "description": "Optional city override for this request only; defaults to user's saved profile city."},
+                    "city": {
+                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "description": "Optional city override for this request only; defaults to the user's saved profile city when omitted or null.",
+                    },
                     "cuisine": {"type": "string", "description": "Optional cuisine filter (South Indian, North Indian, Chinese, Biryani, Desserts, Street Food, Healthy, Seafood)."},
                     "query": {"type": "string", "description": "Optional partial restaurant name or cuisine keyword."},
                     "only_open": {"type": "boolean", "description": "If true (default), return only currently open restaurants."},
@@ -201,7 +204,11 @@ def _impl_search_restaurants(
     limit: int = 10,
 ) -> dict[str, Any]:
     session = commerce.ensure_session(uid)
-    effective_city = (city or "").strip() or session["city"]
+    requested_city = city.strip() if isinstance(city, str) else ""
+    profile_city = session.get("city")
+    effective_city = requested_city or (
+        profile_city.strip() if isinstance(profile_city, str) else ""
+    )
     if not effective_city:
         available = commerce.get_available_cities()
         return {
@@ -370,10 +377,12 @@ def execute_shared_mcp_tool(
         }
     try:
         if tool_name == "search_restaurants":
+            raw_city = arguments.get("city")
+            city = (raw_city.strip() or None) if isinstance(raw_city, str) else None
             return _impl_search_restaurants(
                 commerce,
                 user_id,
-                city=arguments.get("city"),
+                city=city,
                 cuisine=arguments.get("cuisine"),
                 query=arguments.get("query"),
                 only_open=arguments.get("only_open", True),

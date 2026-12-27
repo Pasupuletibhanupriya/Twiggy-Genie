@@ -12,7 +12,7 @@ from backend.commerce import CommerceService
 from backend.config import Settings
 from backend.llm.groq_client import GroqLLMClient
 from backend.main import create_app
-from backend.mcp_server import EXPECTED_MCP_TOOL_NAMES, execute_shared_mcp_tool
+from backend.mcp_server import MCP_EIGHT_TOOL_SCHEMAS, EXPECTED_MCP_TOOL_NAMES, execute_shared_mcp_tool
 from backend.seed import seed_database
 
 DATASET_DIR = Path(r"C:\Users\pasup\Downloads\1797832421911-twiggy_genie_v1\twiggy_genie_v1")
@@ -120,10 +120,94 @@ def test_missing_city_returns_structured_missing_city_error(tmp_path: Path):
     _, commerce = _setup(tmp_path, fake_sdk)
     commerce.update_profile("no-city-user", diet="veg", allergens=[])
 
-    res = execute_shared_mcp_tool(commerce, "no-city-user", "search_restaurants", {})
-    assert res["ok"] is False
-    assert res["error_code"] == "missing_city"
-    assert len(res["available_cities"]) == 6
+    for arguments in ({}, {"city": None}, {"city": ""}, {"city": "   "}, {"city": 123}):
+        res = execute_shared_mcp_tool(
+            commerce, "no-city-user", "search_restaurants", arguments
+        )
+        assert res["ok"] is False
+        assert res["error_code"] == "missing_city"
+        assert len(res["available_cities"]) == 6
+
+
+def test_search_restaurants_city_schema_and_profile_fallback(tmp_path: Path):
+    fake_sdk = _SharedMCPCapturingGroq({})
+    _, commerce = _setup(tmp_path, fake_sdk)
+    search_schema = next(
+        tool["function"]["parameters"]
+        for tool in MCP_EIGHT_TOOL_SCHEMAS
+        if tool["function"]["name"] == "search_restaurants"
+    )
+    assert tuple(tool["function"]["name"] for tool in MCP_EIGHT_TOOL_SCHEMAS) == EXPECTED_MCP_TOOL_NAMES
+    assert search_schema["properties"]["city"]["anyOf"] == [
+        {"type": "string"},
+        {"type": "null"},
+    ]
+
+    commerce.update_profile("profile-city-user", city="Bengaluru")
+    explicit_city = execute_shared_mcp_tool(
+        commerce, "profile-city-user", "search_restaurants", {"city": " Hyderabad "}
+    )
+    null_city = execute_shared_mcp_tool(
+        commerce, "profile-city-user", "search_restaurants", {"city": None}
+    )
+    missing_city = execute_shared_mcp_tool(
+        commerce, "profile-city-user", "search_restaurants", {}
+    )
+    empty_city = execute_shared_mcp_tool(
+        commerce, "profile-city-user", "search_restaurants", {"city": ""}
+    )
+    whitespace_city = execute_shared_mcp_tool(
+        commerce, "profile-city-user", "search_restaurants", {"city": "   "}
+    )
+    invalid_city = execute_shared_mcp_tool(
+        commerce, "profile-city-user", "search_restaurants", {"city": 123}
+    )
+    unsupported_city = execute_shared_mcp_tool(
+        commerce, "profile-city-user", "search_restaurants", {"city": "Kakinada"}
+    )
+
+    assert explicit_city["applied_city"] == "Hyderabad"
+    for result in (null_city, missing_city, empty_city, whitespace_city, invalid_city):
+        assert result["applied_city"] == "Bengaluru"
+    assert unsupported_city["ok"] is True
+    assert unsupported_city["applied_city"] == "Kakinada"
+    assert unsupported_city["city_covered"] is False
+    assert commerce.ensure_session("profile-city-user")["city"] == "Bengaluru"
+
+
+def test_agent_asks_for_city_when_request_and_profile_have_none(tmp_path: Path):
+    class _NullCitySearchGroq:
+        def __init__(self):
+            self.calls = 0
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        def _create(self, **_kwargs):
+            self.calls += 1
+            tc = SimpleNamespace(
+                id="call_search_no_city",
+                function=SimpleNamespace(
+                    name="search_restaurants", arguments=json.dumps({"city": None})
+                ),
+            )
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="", tool_calls=[tc]))]
+            )
+
+    fake_sdk = _NullCitySearchGroq()
+    app, _ = _setup(tmp_path, fake_sdk)
+    with TestClient(app) as client:
+        tok = client.post("/api/eval/token", json={"diet": "veg", "allergens": []}).json()
+        resp = client.post(
+            "/chat",
+            headers={"Authorization": f"Bearer {tok['token']}"},
+            json={"session_id": "ignored", "message": "Show me restaurants"},
+        )
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["reply"] == "Which city would you like to order in?"
+    assert body["tool_calls"][0]["error_code"] == "missing_city"
+    assert fake_sdk.calls == 1
 
 
 def test_agent_blocks_same_turn_or_unconfirmed_place_order(tmp_path: Path):

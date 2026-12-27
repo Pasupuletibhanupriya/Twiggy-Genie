@@ -209,6 +209,7 @@ class TwiggyGenieAgent:
         pending_confirmation: dict[str, Any] | None = None
         placed_order: dict[str, Any] | None = None
         city_not_covered: dict[str, Any] | None = None
+        missing_city_requested = False
         previewed_in_this_turn = False
         assistant_reply = ""
 
@@ -250,11 +251,17 @@ class TwiggyGenieAgent:
                 raw_args = tc.function.arguments or "{}"
                 try:
                     parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
-                except json.JSONDecodeError:
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    parsed_args = {}
+                if not isinstance(parsed_args, dict):
                     parsed_args = {}
 
                 # Security gate: override LLM-claimed confirmation flags with server-verified user turn intent
                 exec_args = dict(parsed_args)
+                if tc.function.name == "search_restaurants":
+                    requested_city = exec_args.get("city")
+                    if not isinstance(requested_city, str) or not requested_city.strip():
+                        exec_args.pop("city", None)
                 if tc.function.name == "place_order":
                     if previewed_in_this_turn:
                         result = {
@@ -302,6 +309,8 @@ class TwiggyGenieAgent:
                         for r in result.get("restaurants") or []:
                             if isinstance(r, dict) and r.get("id"):
                                 recommended_restaurants[r["id"]] = r
+                elif tc.function.name == "search_restaurants" and result.get("error_code") == "missing_city":
+                    missing_city_requested = True
                 elif tc.function.name == "get_menu" and result.get("ok"):
                     rest = result.get("restaurant")
                     if isinstance(rest, dict) and rest.get("id"):
@@ -366,6 +375,9 @@ class TwiggyGenieAgent:
                         "content": serialized_for_llm,
                     }
                 )
+            if missing_city_requested:
+                assistant_reply = "Which city would you like to order in?"
+                break
         else:
             assistant_reply = (
                 "I reached the tool-step limit for this request. Please clarify your preference "
