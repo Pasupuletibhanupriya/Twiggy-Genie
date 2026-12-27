@@ -6,24 +6,36 @@ All Groq API calls stay strictly server-side. No endpoint ever returns GROQ_API_
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import logging
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from groq import (
+    APITimeoutError,
+    AuthenticationError,
+    InternalServerError,
+    PermissionDeniedError,
+    RateLimitError,
+)
 from pydantic import BaseModel, Field
 from starlette.routing import Route
 
 from backend.agent import TwiggyGenieAgent
-from backend.commerce import CommerceError, CommerceService
+from backend.commerce import _UNSET, CommerceError, CommerceService
 from backend.config import get_settings
 from backend.db import init_db
 from backend.llm.groq_client import GroqLLMClient, GroqNotConfiguredError
 from backend.mcp_server import EXPECTED_MCP_TOOL_NAMES, MCP_EIGHT_TOOL_SCHEMAS, build_mcp_server
 
+logger = logging.getLogger("twiggy_genie")
+
 
 class EvalTokenRequest(BaseModel):
+    display_name: str | None = None
+    email: str | None = None
     diet: str | None = None
     allergens: list[str] = Field(default_factory=list)
     city: str | None = None
@@ -44,6 +56,8 @@ class CancelOrderRequest(BaseModel):
 
 
 class ProfileUpdateRequest(BaseModel):
+    display_name: str | None = None
+    email: str | None = None
     city: str | None = None
     diet: str | None = None
     allergens: list[str] | None = None
@@ -146,12 +160,35 @@ def create_app(
     def list_agent_tools() -> dict[str, Any]:
         return {"tools": MCP_EIGHT_TOOL_SCHEMAS, "count": len(MCP_EIGHT_TOOL_SCHEMAS)}
 
+    def _resolve_authorized_session(self_session_id: str, authorization: str | None) -> str:
+        """If a Bearer token is provided, verify it and enforce ownership of session_id."""
+        if not authorization:
+            return self_session_id
+        parts = authorization.split(None, 1)
+        if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
+            raise HTTPException(
+                status_code=401,
+                detail={"code": "unauthorized", "message": "Malformed Authorization: Bearer <token> header."},
+            )
+        try:
+            token_session_id = svc.authenticate_bearer_token(parts[1].strip())
+        except CommerceError as exc:
+            _raise_http(exc)
+        if self_session_id != "me" and self_session_id != token_session_id:
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "forbidden", "message": "Cannot access another user's profile or orders."},
+            )
+        return token_session_id
+
     # --- Evaluation Token API ---
     @app.post("/api/eval/token")
     def create_eval_token(body: EvalTokenRequest) -> dict[str, Any]:
         """Create a fresh isolated user and return a bearer token valid for /mcp."""
         try:
             return svc.create_eval_user_and_token(
+                display_name=body.display_name,
+                email=body.email,
                 diet=body.diet,
                 allergens=body.allergens,
                 city=body.city,
@@ -162,6 +199,15 @@ def create_app(
             )
         except CommerceError as exc:
             _raise_http(exc)
+
+    @app.post("/api/auth/logout")
+    def logout(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+        """Revoke the active bearer token (if supplied) on logout."""
+        if authorization:
+            parts = authorization.split(None, 1)
+            if len(parts) == 2 and parts[0].lower() == "bearer" and parts[1].strip():
+                svc.revoke_bearer_token(parts[1].strip())
+        return {"status": "logged_out"}
 
     # --- Restaurants & Menus ---
     @app.get("/cities")
@@ -238,24 +284,44 @@ def create_app(
 
     # --- Sessions & Profiles ---
     @app.get("/sessions/{session_id}/profile")
-    def get_profile(session_id: str) -> dict[str, Any]:
-        return svc.ensure_session(session_id)
+    def get_profile(
+        session_id: str,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        resolved = _resolve_authorized_session(session_id, authorization)
+        return svc.ensure_session(resolved)
 
     @app.put("/sessions/{session_id}/profile")
-    def update_profile(session_id: str, body: ProfileUpdateRequest) -> dict[str, Any]:
+    def update_profile(
+        session_id: str,
+        body: ProfileUpdateRequest,
+        authorization: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        resolved = _resolve_authorized_session(session_id, authorization)
+        fields_set = body.model_fields_set
         try:
             return svc.update_profile(
-                session_id,
-                city=body.city,
-                diet=body.diet,
-                allergens=body.allergens,
-                budget=body.budget,
-                delivery_address=body.delivery_address,
-                user_lat=body.user_lat,
-                user_lng=body.user_lng,
+                resolved,
+                display_name=body.display_name if "display_name" in fields_set else _UNSET,
+                email=body.email if "email" in fields_set else _UNSET,
+                city=body.city if "city" in fields_set else _UNSET,
+                diet=body.diet if "diet" in fields_set else _UNSET,
+                allergens=body.allergens if "allergens" in fields_set else _UNSET,
+                budget=body.budget if "budget" in fields_set else _UNSET,
+                delivery_address=body.delivery_address if "delivery_address" in fields_set else _UNSET,
+                user_lat=body.user_lat if "user_lat" in fields_set else _UNSET,
+                user_lng=body.user_lng if "user_lng" in fields_set else _UNSET,
             )
         except CommerceError as exc:
             _raise_http(exc)
+
+    @app.get("/sessions/{session_id}/orders")
+    def list_session_orders(
+        session_id: str,
+        authorization: str | None = Header(default=None),
+    ) -> list[dict[str, Any]]:
+        resolved = _resolve_authorized_session(session_id, authorization)
+        return svc.list_orders_for_session(resolved)
 
     # --- Cart ---
     @app.get("/sessions/{session_id}/cart")
@@ -266,6 +332,13 @@ def create_app(
     def add_to_cart(body: CartAddRequest) -> dict[str, Any]:
         try:
             return svc.add_to_cart(body.session_id, body.dish_id, body.quantity)
+        except CommerceError as exc:
+            _raise_http(exc)
+
+    @app.post("/cart/replace")
+    def replace_cart(body: CartAddRequest) -> dict[str, Any]:
+        try:
+            return svc.replace_cart_with_item(body.session_id, body.dish_id, body.quantity)
         except CommerceError as exc:
             _raise_http(exc)
 
@@ -345,15 +418,62 @@ def create_app(
                 _raise_http(exc)
 
         try:
-            return agent.run_turn(resolved_session_id, body.message)
+            result = agent.run_turn(resolved_session_id, body.message)
+            if result.get("tool_calls"):
+                logger.info(
+                    "chat_tool_trace session=%s tools=%s",
+                    resolved_session_id,
+                    [(t["tool"], t["ok"], t.get("error_code")) for t in result["tool_calls"]],
+                )
+            return result
         except GroqNotConfiguredError as exc:
+            logger.warning("chat_groq_not_configured session=%s", resolved_session_id)
             raise HTTPException(
                 status_code=503,
                 detail={"code": "groq_not_configured", "message": str(exc)},
             )
+        except RateLimitError as exc:
+            headers: dict[str, str] = {}
+            resp = getattr(exc, "response", None)
+            if resp is not None:
+                retry_after = resp.headers.get("retry-after") or resp.headers.get("Retry-After")
+                if retry_after:
+                    headers["Retry-After"] = retry_after
+            msg = llm.sanitize_output(str(exc))
+            logger.warning("chat_groq_rate_limit session=%s retry_after=%s", resolved_session_id, headers.get("Retry-After"))
+            raise HTTPException(
+                status_code=429,
+                detail={"code": "rate_limit_exceeded", "message": f"Groq rate limit reached: {msg}"},
+                headers=headers or None,
+            )
+        except AuthenticationError:
+            logger.error("chat_groq_auth_error session=%s", resolved_session_id)
+            raise HTTPException(
+                status_code=401,
+                detail={"code": "llm_auth_error", "message": "Groq authentication failed. Verify GROQ_API_KEY in server configuration."},
+            )
+        except PermissionDeniedError:
+            logger.error("chat_groq_permission_error session=%s", resolved_session_id)
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "llm_permission_error", "message": "Groq API key does not have permission for the requested model or resource."},
+            )
+        except APITimeoutError:
+            logger.warning("chat_groq_timeout session=%s", resolved_session_id)
+            raise HTTPException(
+                status_code=504,
+                detail={"code": "llm_timeout", "message": "Groq API request timed out. Please try again."},
+            )
+        except InternalServerError:
+            logger.error("chat_groq_internal_error session=%s", resolved_session_id)
+            raise HTTPException(
+                status_code=502,
+                detail={"code": "llm_upstream_error", "message": "Groq API encountered an internal server error. Please try again."},
+            )
         except Exception as exc:
             # Never echo secrets or raw auth headers back to clients
             msg = llm.sanitize_output(str(exc))
+            logger.exception("chat_groq_error session=%s detail=%s", resolved_session_id, msg)
             raise HTTPException(
                 status_code=502,
                 detail={"code": "llm_error", "message": f"Groq backend error: {msg}"},

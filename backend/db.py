@@ -54,6 +54,8 @@ CREATE INDEX IF NOT EXISTS idx_dish_allergens_allergen
 
 CREATE TABLE IF NOT EXISTS sessions (
     session_id TEXT PRIMARY KEY,
+    display_name TEXT,
+    email TEXT,
     city TEXT,
     diet TEXT CHECK (diet IS NULL OR diet IN ('veg', 'egg', 'nonveg', 'jain')),
     allergens_json TEXT NOT NULL DEFAULT '[]',
@@ -161,6 +163,12 @@ def get_connection(db_path: Path) -> sqlite3.Connection:
 
 def _apply_migrations(conn: sqlite3.Connection) -> None:
     """Safely upgrade existing local SQLite databases without losing data."""
+    session_cols = {row[1] for row in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+    if "display_name" not in session_cols:
+        conn.execute("ALTER TABLE sessions ADD COLUMN display_name TEXT")
+    if "email" not in session_cols:
+        conn.execute("ALTER TABLE sessions ADD COLUMN email TEXT")
+
     conf_cols = {row[1] for row in conn.execute("PRAGMA table_info(order_confirmations)").fetchall()}
     if "expires_at" not in conf_cols:
         conn.execute("ALTER TABLE order_confirmations ADD COLUMN expires_at TEXT NOT NULL DEFAULT ''")

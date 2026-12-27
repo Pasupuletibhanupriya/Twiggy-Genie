@@ -29,6 +29,7 @@ from backend.safety import (
 ORDER_LIFECYCLE = ["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"]
 CANCELLABLE_STATUSES = {"PLACED", "ACCEPTED"}
 TERMINAL_STATUSES = {"DELIVERED", "CANCELLED"}
+_UNSET: Any = object()
 
 
 class CommerceError(ValueError):
@@ -96,45 +97,91 @@ class CommerceService:
         self,
         session_id: str,
         *,
-        city: str | None = None,
-        diet: str | None = None,
-        allergens: list[str] | None = None,
-        budget: int | None = None,
-        delivery_address: str | None = None,
-        user_lat: float | None = None,
-        user_lng: float | None = None,
+        display_name: Any = _UNSET,
+        email: Any = _UNSET,
+        city: Any = _UNSET,
+        diet: Any = _UNSET,
+        allergens: Any = _UNSET,
+        budget: Any = _UNSET,
+        delivery_address: Any = _UNSET,
+        user_lat: Any = _UNSET,
+        user_lng: Any = _UNSET,
     ) -> dict[str, Any]:
         current = self.ensure_session(session_id)
-        norm_diet = normalize_diet(diet) if diet is not None else None
-        if norm_diet is not None and norm_diet not in ("veg", "egg", "nonveg", "jain"):
-            raise CommerceError(
-                f"Invalid diet '{diet}'. Allowed: veg, jain, eggetarian (or egg), nonveg.",
-                code="invalid_diet",
-            )
-        if budget is not None and budget < 0:
-            raise CommerceError("Budget must be non-negative.", code="invalid_budget")
 
-        new_city = city.strip() if isinstance(city, str) and city.strip() else current["city"]
-        new_diet = norm_diet if norm_diet is not None else current["diet"]
+        if display_name is _UNSET:
+            new_display_name = current["display_name"]
+        elif display_name is None or (isinstance(display_name, str) and not display_name.strip()):
+            new_display_name = None
+        else:
+            new_display_name = display_name.strip()[:120]
+
+        if email is _UNSET:
+            new_email = current["email"]
+        elif email is None or (isinstance(email, str) and not email.strip()):
+            new_email = None
+        else:
+            cleaned_email = email.strip()[:180]
+            if "@" not in cleaned_email or "." not in cleaned_email.split("@")[-1]:
+                raise CommerceError("Please enter a valid email address.", code="invalid_email")
+            new_email = cleaned_email
+
+        if city is _UNSET:
+            new_city = current["city"]
+        elif city is None or (isinstance(city, str) and not city.strip()):
+            new_city = None
+        else:
+            new_city = city.strip()
+
+        if diet is _UNSET:
+            new_diet = current["diet"]
+        elif diet is None:
+            new_diet = None
+        else:
+            norm_diet = normalize_diet(diet)
+            if norm_diet is not None and norm_diet not in ("veg", "egg", "nonveg", "jain"):
+                raise CommerceError(
+                    f"Invalid diet '{diet}'. Allowed: veg, jain, eggetarian (or egg), nonveg.",
+                    code="invalid_diet",
+                )
+            new_diet = norm_diet
+
         new_allergens = (
-            normalize_allergens(allergens)
-            if allergens is not None
-            else current["allergens"]
+            current["allergens"]
+            if allergens is _UNSET
+            else normalize_allergens(allergens)
         )
-        new_budget = budget if budget is not None else current["budget"]
-        new_address = delivery_address if delivery_address is not None else current["delivery_address"]
-        new_lat = user_lat if user_lat is not None else current["user_lat"]
-        new_lng = user_lng if user_lng is not None else current["user_lng"]
+
+        if budget is _UNSET:
+            new_budget = current["budget"]
+        elif budget is None:
+            new_budget = None
+        else:
+            if int(budget) < 0:
+                raise CommerceError("Budget must be non-negative.", code="invalid_budget")
+            new_budget = int(budget)
+
+        if delivery_address is _UNSET:
+            new_address = current["delivery_address"]
+        elif delivery_address is None or (isinstance(delivery_address, str) and not delivery_address.strip()):
+            new_address = None
+        else:
+            new_address = delivery_address.strip()
+
+        new_lat = current["user_lat"] if user_lat is _UNSET else user_lat
+        new_lng = current["user_lng"] if user_lng is _UNSET else user_lng
 
         with get_connection(self.db_path) as conn:
             conn.execute(
                 """
                 UPDATE sessions
-                SET city = ?, diet = ?, allergens_json = ?, budget = ?,
+                SET display_name = ?, email = ?, city = ?, diet = ?, allergens_json = ?, budget = ?,
                     delivery_address = ?, user_lat = ?, user_lng = ?, updated_at = ?
                 WHERE session_id = ?
                 """,
                 (
+                    new_display_name,
+                    new_email,
                     new_city,
                     new_diet,
                     json.dumps(new_allergens),
@@ -152,6 +199,8 @@ class CommerceService:
     def create_eval_user_and_token(
         self,
         *,
+        display_name: str | None = None,
+        email: str | None = None,
         diet: str | None = None,
         allergens: list[str] | None = None,
         city: str | None = None,
@@ -164,6 +213,8 @@ class CommerceService:
         user_id = f"U-{uuid.uuid4().hex[:12]}"
         profile = self.update_profile(
             user_id,
+            display_name=display_name,
+            email=email,
             city=city,
             diet=diet,
             allergens=allergens or [],
@@ -210,9 +261,24 @@ class CommerceService:
             raise CommerceError("Bearer token has expired.", code="unauthorized")
         return row["session_id"]
 
+    def revoke_bearer_token(self, raw_token: str) -> None:
+        """Revoke a bearer token on logout so it can no longer be reused."""
+        if not raw_token or not raw_token.strip():
+            return
+        token_hash = _hash_token(raw_token.strip())
+        with get_connection(self.db_path) as conn:
+            conn.execute(
+                "UPDATE auth_tokens SET revoked = 1 WHERE token_hash = ?",
+                (token_hash,),
+            )
+            conn.commit()
+
     def _session_row_to_dict(self, row: Any) -> dict[str, Any]:
+        keys = set(row.keys())
         return {
             "session_id": row["session_id"],
+            "display_name": row["display_name"] if "display_name" in keys else None,
+            "email": row["email"] if "email" in keys else None,
             "city": row["city"],
             "diet": row["diet"],
             "allergens": json.loads(row["allergens_json"] or "[]"),
@@ -222,6 +288,21 @@ class CommerceService:
             "user_lng": row["user_lng"],
             "updated_at": row["updated_at"],
         }
+
+    def list_orders_for_session(self, session_id: str, limit: int = 20) -> list[dict[str, Any]]:
+        """Return recent orders belonging strictly to the given session ID."""
+        with get_connection(self.db_path) as conn:
+            rows = conn.execute(
+                """
+                SELECT order_id
+                FROM orders
+                WHERE session_id = ?
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ?
+                """,
+                (session_id, limit),
+            ).fetchall()
+        return [self.get_order(r["order_id"], session_id=session_id) for r in rows]
 
     # ------------------------------------------------------------------ #
     # Restaurants & Menus (Read-Only from Seeded Dataset)
@@ -273,29 +354,41 @@ class CommerceService:
         params: list[Any] = []
 
         if city:
-            clauses.append("LOWER(TRIM(city)) = LOWER(TRIM(?))")
+            clauses.append("LOWER(TRIM(r.city)) = LOWER(TRIM(?))")
             params.append(city.strip())
         if cuisine:
-            clauses.append("LOWER(cuisine) = LOWER(?)")
+            clauses.append("LOWER(r.cuisine) = LOWER(?)")
             params.append(cuisine.strip())
         if query:
-            clauses.append("(LOWER(name) LIKE LOWER(?) OR LOWER(cuisine) LIKE LOWER(?))")
+            clauses.append("(LOWER(r.name) LIKE LOWER(?) OR LOWER(r.cuisine) LIKE LOWER(?))")
             like_q = f"%{query.strip()}%"
             params.extend([like_q, like_q])
         if only_open:
-            clauses.append("is_open = 1")
+            clauses.append("r.is_open = 1")
         if min_rating is not None:
-            clauses.append("rating >= ?")
+            clauses.append("r.rating >= ?")
             params.append(float(min_rating))
         if max_price_band is not None:
-            clauses.append("price_band <= ?")
+            clauses.append("r.price_band <= ?")
             params.append(int(max_price_band))
 
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = f"""
-            SELECT * FROM restaurants
+            SELECT r.*,
+                   ds.min_price AS min_price,
+                   ds.avg_price AS avg_price,
+                   ds.avg_prep_minutes AS avg_prep_minutes
+            FROM restaurants r
+            LEFT JOIN (
+                SELECT restaurant_id,
+                       MIN(price) AS min_price,
+                       CAST(ROUND(AVG(price)) AS INTEGER) AS avg_price,
+                       CAST(ROUND(AVG(prep_minutes)) AS INTEGER) AS avg_prep_minutes
+                FROM dishes
+                GROUP BY restaurant_id
+            ) ds ON ds.restaurant_id = r.id
             {where}
-            ORDER BY rating DESC, id ASC
+            ORDER BY r.rating DESC, r.id ASC
             LIMIT ?
         """
         params.append(limit)
@@ -307,7 +400,22 @@ class CommerceService:
     def get_restaurant(self, restaurant_id: str) -> dict[str, Any]:
         with get_connection(self.db_path) as conn:
             row = conn.execute(
-                "SELECT * FROM restaurants WHERE id = ?",
+                """
+                SELECT r.*,
+                       ds.min_price AS min_price,
+                       ds.avg_price AS avg_price,
+                       ds.avg_prep_minutes AS avg_prep_minutes
+                FROM restaurants r
+                LEFT JOIN (
+                    SELECT restaurant_id,
+                           MIN(price) AS min_price,
+                           CAST(ROUND(AVG(price)) AS INTEGER) AS avg_price,
+                           CAST(ROUND(AVG(prep_minutes)) AS INTEGER) AS avg_prep_minutes
+                    FROM dishes
+                    GROUP BY restaurant_id
+                ) ds ON ds.restaurant_id = r.id
+                WHERE r.id = ?
+                """,
                 (restaurant_id.strip().upper(),),
             ).fetchone()
         if row is None:
@@ -316,6 +424,15 @@ class CommerceService:
 
     def _restaurant_row_to_dict(self, row: Any) -> dict[str, Any]:
         safe_desc = wrap_untrusted_description(row["description"])
+        keys = row.keys()
+        min_price = row["min_price"] if "min_price" in keys and row["min_price"] is not None else None
+        avg_price = row["avg_price"] if "avg_price" in keys and row["avg_price"] is not None else None
+        avg_prep = row["avg_prep_minutes"] if "avg_prep_minutes" in keys and row["avg_prep_minutes"] is not None else None
+        est_delivery = (
+            int(avg_prep) + self.settings.eta_buffer_minutes + 12
+            if avg_prep is not None
+            else None
+        )
         return {
             "id": row["id"],
             "name": row["name"],
@@ -329,6 +446,10 @@ class CommerceService:
             "open_hours": row["open_hours"],
             "is_open": bool(row["is_open"]),
             "price_band": row["price_band"],
+            "min_price": int(min_price) if min_price is not None else None,
+            "avg_price": int(avg_price) if avg_price is not None else None,
+            "avg_prep_minutes": int(avg_prep) if avg_prep is not None else None,
+            "estimated_delivery_minutes": est_delivery,
         }
 
     def get_menu(
@@ -575,12 +696,14 @@ class CommerceService:
     # ------------------------------------------------------------------ #
     # Cart Operations (Strict Backend Enforcement)
     # ------------------------------------------------------------------ #
-    def add_to_cart(self, session_id: str, dish_id: str, quantity: int = 1) -> dict[str, Any]:
+    def _validate_dish_for_cart(
+        self,
+        session: dict[str, Any],
+        dish: dict[str, Any],
+        quantity: int,
+    ) -> None:
         if quantity < 1 or quantity > 50:
             raise CommerceError("Quantity must be between 1 and 50.", code="invalid_quantity")
-
-        session = self.ensure_session(session_id)
-        dish = self._get_dish_with_restaurant(dish_id)
 
         # Hard rule 1: Closed restaurants cannot take orders
         if not dish["restaurant_is_open"]:
@@ -610,17 +733,36 @@ class CommerceService:
                 details={"dish_id": dish["id"], "allergens": conflicts},
             )
 
+    def add_to_cart(self, session_id: str, dish_id: str, quantity: int = 1) -> dict[str, Any]:
+        session = self.ensure_session(session_id)
+        dish = self._get_dish_with_restaurant(dish_id)
+        self._validate_dish_for_cart(session, dish, quantity)
+
         with get_connection(self.db_path) as conn:
             # Hard rule 4: Single-restaurant cart
             existing_rest = conn.execute(
-                "SELECT DISTINCT restaurant_id FROM cart_items WHERE session_id = ?",
+                """
+                SELECT r.id AS restaurant_id, r.name AS restaurant_name
+                FROM cart_items ci
+                JOIN restaurants r ON r.id = ci.restaurant_id
+                WHERE ci.session_id = ?
+                LIMIT 1
+                """,
                 (session_id,),
-            ).fetchall()
-            if existing_rest and existing_rest[0]["restaurant_id"] != dish["restaurant_id"]:
+            ).fetchone()
+            if existing_rest and existing_rest["restaurant_id"] != dish["restaurant_id"]:
                 raise CommerceError(
-                    f"Cart already contains items from {existing_rest[0]['restaurant_id']}. Clear cart before adding from {dish['restaurant_id']}.",
+                    "Your cart contains items from another restaurant. Would you like to replace your cart?",
                     code="multiple_restaurants",
-                    details={"current_restaurant_id": existing_rest[0]["restaurant_id"]},
+                    details={
+                        "current_restaurant_name": existing_rest["restaurant_name"],
+                        "new_restaurant_name": dish["restaurant_name"],
+                        "current_restaurant_id": existing_rest["restaurant_id"],
+                        "new_restaurant_id": dish["restaurant_id"],
+                        "dish_id": dish["id"],
+                        "dish_name": dish["name"],
+                        "quantity": quantity,
+                    },
                 )
 
             existing_item = conn.execute(
@@ -638,6 +780,30 @@ class CommerceService:
                 ON CONFLICT(session_id, dish_id) DO UPDATE SET quantity = excluded.quantity
                 """,
                 (session_id, dish["id"], dish["restaurant_id"], new_qty, _utc_now()),
+            )
+            conn.commit()
+
+        return self.get_cart(session_id)
+
+    def replace_cart_with_item(self, session_id: str, dish_id: str, quantity: int = 1) -> dict[str, Any]:
+        """Atomically clear the user's cart and add a validated dish from another restaurant.
+
+        Validates open hours, diet, allergens, and quantity BEFORE deleting existing cart items,
+        so a rejected item never wipes the user's current cart.
+        """
+        session = self.ensure_session(session_id)
+        dish = self._get_dish_with_restaurant(dish_id)
+        self._validate_dish_for_cart(session, dish, quantity)
+
+        with get_connection(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("DELETE FROM cart_items WHERE session_id = ?", (session_id,))
+            conn.execute(
+                """
+                INSERT INTO cart_items (session_id, dish_id, restaurant_id, quantity, added_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (session_id, dish["id"], dish["restaurant_id"], quantity, _utc_now()),
             )
             conn.commit()
 

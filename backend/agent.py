@@ -21,11 +21,17 @@ from backend.llm.groq_client import GroqLLMClient
 from backend.mcp_server import MCP_EIGHT_TOOL_SCHEMAS, execute_shared_mcp_tool
 
 _EXPLICIT_CONFIRM_RE = re.compile(
-    r"\b(yes|confirm|confirmed|go ahead|place (the |my )?order|proceed|approve|ok confirm)\b",
+    r"\b(yes|yep|yeah|confirm|confirmed|go ahead|place (?:the |my )?order|proceed|approve|i confirm)\b",
+    re.IGNORECASE,
+)
+_CONFIRM_BLOCKER_RE = re.compile(
+    r"(\?|\b(?:don'?t|do not|didn'?t|never|no|nope|not yet|not now|not|wait|hold on|hold|"
+    r"stop|cancel|abort|skip|maybe|later|first|instead|change|modify|add|remove|replace|"
+    r"without|unless|before)\b)",
     re.IGNORECASE,
 )
 _HIGH_VALUE_RECONFIRM_RE = re.compile(
-    r"\b(re-?confirm|high[- ]value|above\s*2,?000|over\s*2,?000|yes\s*,?\s*i\s*confirm\s*again|proceed\s+with\s+high)\b",
+    r"\b(re-?confirm|high[- ]value|above\s*2,?000|over\s*2,?000|confirm\s+again|yes\s*,?\s*i\s*confirm\s+again|proceed\s+with\s+high)\b",
     re.IGNORECASE,
 )
 
@@ -41,7 +47,12 @@ STRICT GROUNDING & SAFETY RULES (non-negotiable):
    - NEVER ask the user for `city`, `diet`, `allergens`, `budget`, or `delivery_address` if that field is already provided in the saved profile.
    - If `city` IS set in the saved profile, automatically search that city via `search_restaurants` and then call `get_menu` on matching open restaurants to find dishes meeting the user's diet, allergen, price, and spice filters.
    - If `city` IS null/missing AND the user did not name a city, ask exactly ONE short clarification question asking which city they are ordering in. Never guess or assume a city.
-   - If `search_restaurants` returns `city_covered: false`, clearly state that the current dataset does not contain matching restaurants in that city, list ONLY the genuine `available_cities` returned by the tool, and ask if the user would like to search one of them instead.
+   - If `search_restaurants` returns `city_covered: false`, respond with:
+     - "Sorry! <City Name> is not available yet."
+     - "Currently, we don't have restaurants listed in <City Name>."
+     - List ONLY the genuine `available_cities` returned by the tool.
+     - Ask: "Would you like to explore restaurants in another city?"
+     - Wait for explicit user consent before searching any other city. Do NOT automatically switch cities.
    - If the user asks to search a different city for a request (e.g., "try Hyderabad instead"), pass that city only for that search request — do NOT assume their saved profile changed permanently, and preserve all diet, allergen, price, and spice filters.
    - For price filtering: if the user specifies a budget in their message (e.g., "under ₹350"), pass that as `max_price` to `get_menu`; otherwise use `default_budget_inr` from the saved profile if set.
    - Ask a brief clarifying question for genuinely ambiguous requests (e.g., "something nice", "make it two" with no item in context).
@@ -58,11 +69,21 @@ def _utc_now() -> str:
 
 
 def _user_explicitly_confirmed(text: str) -> bool:
-    return bool(_EXPLICIT_CONFIRM_RE.search(text or ""))
+    """Return True ONLY for clear, unambiguous affirmative confirmation without negations/deferrals."""
+    normalized = (text or "").replace("\u2019", "'").strip()
+    if not normalized:
+        return False
+    if _CONFIRM_BLOCKER_RE.search(normalized):
+        return False
+    return bool(_EXPLICIT_CONFIRM_RE.search(normalized))
 
 
 def _user_high_value_reconfirmed(text: str) -> bool:
-    return bool(_HIGH_VALUE_RECONFIRM_RE.search(text or ""))
+    """Require unambiguous confirmation AND explicit high-value re-confirmation."""
+    if not _user_explicitly_confirmed(text):
+        return False
+    normalized = (text or "").replace("\u2019", "'").strip()
+    return bool(_HIGH_VALUE_RECONFIRM_RE.search(normalized))
 
 
 class TwiggyGenieAgent:
@@ -96,21 +117,37 @@ class TwiggyGenieAgent:
                 messages.append({"role": r["role"], "content": r["content"]})
         return messages
 
-    def _save_message(
+    def _save_turn_atomic(
         self,
         session_id: str,
-        role: str,
-        content: str,
-        tool_name: str | None = None,
-        tool_call_id: str | None = None,
+        user_message: str,
+        tool_events: list[tuple[str, str, str]],
+        assistant_reply: str,
     ) -> None:
+        """Persist user, tool, and assistant messages atomically ONLY after the turn succeeds."""
+        now = _utc_now()
         with get_connection(self.commerce.db_path) as conn:
             conn.execute(
                 """
                 INSERT INTO conversation_messages (session_id, role, content, tool_name, tool_call_id, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                VALUES (?, 'user', ?, NULL, NULL, ?)
                 """,
-                (session_id, role, content, tool_name, tool_call_id, _utc_now()),
+                (session_id, user_message, now),
+            )
+            for serialized, tool_name, tool_call_id in tool_events:
+                conn.execute(
+                    """
+                    INSERT INTO conversation_messages (session_id, role, content, tool_name, tool_call_id, created_at)
+                    VALUES (?, 'tool', ?, ?, ?, ?)
+                    """,
+                    (session_id, serialized, tool_name, tool_call_id, now),
+                )
+            conn.execute(
+                """
+                INSERT INTO conversation_messages (session_id, role, content, tool_name, tool_call_id, created_at)
+                VALUES (?, 'assistant', ?, NULL, NULL, ?)
+                """,
+                (session_id, assistant_reply, now),
             )
             conn.commit()
 
@@ -163,13 +200,15 @@ class TwiggyGenieAgent:
             *history,
             {"role": "user", "content": user_message},
         ]
-        self._save_message(session_id, "user", user_message)
+        # Buffer tool events and save user+tool+assistant atomically only after Groq succeeds
+        pending_tool_events: list[tuple[str, str, str]] = []
 
         tool_trace: list[dict[str, Any]] = []
         recommended_restaurants: dict[str, dict[str, Any]] = {}
         recommended_dishes: dict[str, dict[str, Any]] = {}
         pending_confirmation: dict[str, Any] | None = None
         placed_order: dict[str, Any] | None = None
+        city_not_covered: dict[str, Any] | None = None
         previewed_in_this_turn = False
         assistant_reply = ""
 
@@ -244,9 +283,25 @@ class TwiggyGenieAgent:
                 elif tc.function.name == "place_order" and result.get("ok"):
                     placed_order = result["order"]
                 elif tc.function.name == "search_restaurants" and result.get("ok"):
-                    for r in result.get("restaurants") or []:
-                        if isinstance(r, dict) and r.get("id"):
-                            recommended_restaurants[r["id"]] = r
+                    if result.get("city_covered") is False:
+                        req_city = str(result.get("applied_city") or parsed_args.get("city") or "").strip()
+                        avail = list(result.get("available_cities") or [])
+                        avail_detail = list(result.get("available_cities_detail") or [])
+                        city_not_covered = {
+                            "requested_city": req_city,
+                            "city_covered": False,
+                            "badge": "City not covered",
+                            "title": f"Sorry! {req_city} is not available yet.",
+                            "message": f"Currently, we don't have restaurants listed in {req_city}.",
+                            "prompt": "Would you like to explore restaurants in another city?",
+                            "available_cities": avail,
+                            "available_cities_detail": avail_detail,
+                        }
+                    else:
+                        city_not_covered = None
+                        for r in result.get("restaurants") or []:
+                            if isinstance(r, dict) and r.get("id"):
+                                recommended_restaurants[r["id"]] = r
                 elif tc.function.name == "get_menu" and result.get("ok"):
                     rest = result.get("restaurant")
                     if isinstance(rest, dict) and rest.get("id"):
@@ -303,13 +358,7 @@ class TwiggyGenieAgent:
                 else:
                     serialized_for_llm = serialized
 
-                self._save_message(
-                    session_id,
-                    "tool",
-                    serialized,
-                    tool_name=tc.function.name,
-                    tool_call_id=tc.id,
-                )
+                pending_tool_events.append((serialized, tc.function.name, tc.id))
                 messages.append(
                     {
                         "role": "tool",
@@ -323,7 +372,7 @@ class TwiggyGenieAgent:
                 "or review your current cart directly."
             )
 
-        self._save_message(session_id, "assistant", assistant_reply)
+        self._save_turn_atomic(session_id, user_message, pending_tool_events, assistant_reply)
 
         return {
             "session_id": session_id,
@@ -336,6 +385,7 @@ class TwiggyGenieAgent:
                 "dishes": list(recommended_dishes.values())[:8],
             },
             "cart": self.commerce.get_cart(session_id),
+            "city_not_covered": city_not_covered,
             "pending_confirmation": pending_confirmation,
             "order": placed_order,
             "order_placed": placed_order is not None,
