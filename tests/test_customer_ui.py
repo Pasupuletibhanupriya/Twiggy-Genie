@@ -160,6 +160,7 @@ def test_markdown_renderer_and_friendly_errors_and_dom_integrity():
     # Uses safe formatted renderer instead of raw text bubble
     assert "renderFormattedMessageHtml(payload.reply)" in js
     assert "friendlyErrorMessage(err)" in js
+    assert "if (state.chatRequestPending) return;" in js
 
     # Verify all getElementById references exist in static HTML or dynamic JS templates
     html_ids = set(re.findall(r'\bid="([^"]+)"', html))
@@ -205,6 +206,12 @@ if (out.includes('<script>')) throw new Error('XSS not escaped');
 
 const err429 = friendlyErrorMessage({ code: 'rate_limit_exceeded', status: 429, message: "Error code: 429 - {'error': 'x'}" });
 if (err429.includes('429') || err429.includes('{')) throw new Error('Raw 429 leaked: ' + err429);
+const retryMessage = friendlyErrorMessage({ code: 'rate_limit_exceeded', status: 429, retryAfterSeconds: 864 });
+if (!retryMessage.includes('14 minutes 24 seconds')) throw new Error('Retry duration missing: ' + retryMessage);
+const quotaMessage = friendlyErrorMessage({ code: 'rate_limit_exceeded', status: 429, quotaExhausted: true });
+if (!quotaMessage.includes('usage limit')) throw new Error('Quota message missing: ' + quotaMessage);
+const otherBackendError = friendlyErrorMessage({ code: 'invalid_request', status: 400, message: 'Invalid request.' });
+if (otherBackendError !== 'Invalid request.') throw new Error('Unrelated error was remapped: ' + otherBackendError);
 
 const errRaw = friendlyErrorMessage({ status: 400, message: "Traceback: {'secret': 'x'}" });
 if (errRaw.includes('Traceback') || errRaw.includes('{')) throw new Error('Raw traceback leaked: ' + errRaw);

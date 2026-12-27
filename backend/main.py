@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 import logging
+import math
 from pathlib import Path
 from typing import Any
 
@@ -26,9 +27,9 @@ from starlette.routing import Route
 from backend.agent import TwiggyGenieAgent
 from backend.commerce import _UNSET, CommerceError, CommerceService
 from backend.config import get_settings
-from backend.db import init_db
-from backend.llm.groq_client import GroqLLMClient, GroqNotConfiguredError
+from backend.llm.groq_client import GroqLLMClient, GroqNotConfiguredError, GroqRateLimitError
 from backend.mcp_server import EXPECTED_MCP_TOOL_NAMES, MCP_EIGHT_TOOL_SCHEMAS, build_mcp_server
+from backend.seed import seed_database
 
 logger = logging.getLogger("twiggy_genie")
 
@@ -101,7 +102,7 @@ def create_app(
     commerce: CommerceService | None = None,
     llm_client: GroqLLMClient | None = None,
 ) -> FastAPI:
-    settings = get_settings()
+    settings = commerce.settings if commerce is not None else get_settings()
     svc = commerce or CommerceService(settings=settings)
     llm = llm_client or GroqLLMClient(settings=settings)
     agent = TwiggyGenieAgent(commerce=svc, llm_client=llm, settings=settings)
@@ -109,7 +110,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        init_db(svc.db_path)
+        seed_database(dataset_dir=settings.dataset_dir, db_path=svc.db_path)
         async with mcp_session_manager.run():
             yield
 
@@ -432,18 +433,34 @@ def create_app(
                 status_code=503,
                 detail={"code": "groq_not_configured", "message": str(exc)},
             )
-        except RateLimitError as exc:
+        except (GroqRateLimitError, RateLimitError) as exc:
             headers: dict[str, str] = {}
-            resp = getattr(exc, "response", None)
-            if resp is not None:
-                retry_after = resp.headers.get("retry-after") or resp.headers.get("Retry-After")
-                if retry_after:
-                    headers["Retry-After"] = retry_after
-            msg = llm.sanitize_output(str(exc))
-            logger.warning("chat_groq_rate_limit session=%s retry_after=%s", resolved_session_id, headers.get("Retry-After"))
+            retry_after_seconds = getattr(exc, "retry_after_seconds", None)
+            if retry_after_seconds is None:
+                resp = getattr(exc, "response", None)
+                if resp is not None:
+                    raw_retry_after = resp.headers.get("retry-after") or resp.headers.get("Retry-After")
+                    try:
+                        retry_after_seconds = max(0, math.ceil(float(raw_retry_after)))
+                    except (TypeError, ValueError):
+                        retry_after_seconds = None
+            if retry_after_seconds is not None:
+                headers["Retry-After"] = str(retry_after_seconds)
+            quota_exhausted = bool(getattr(exc, "quota_exhausted", False))
+            logger.warning(
+                "chat_groq_rate_limit session=%s retry_after_seconds=%s quota_exhausted=%s",
+                resolved_session_id,
+                retry_after_seconds,
+                quota_exhausted,
+            )
             raise HTTPException(
                 status_code=429,
-                detail={"code": "rate_limit_exceeded", "message": f"Groq rate limit reached: {msg}"},
+                detail={
+                    "code": "rate_limit_exceeded",
+                    "message": "The chat assistant is temporarily rate-limited. Please wait before trying again.",
+                    "retry_after_seconds": retry_after_seconds,
+                    "quota_exhausted": quota_exhausted,
+                },
                 headers=headers or None,
             )
         except AuthenticationError:

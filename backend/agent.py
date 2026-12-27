@@ -115,7 +115,20 @@ class TwiggyGenieAgent:
         for r in reversed(rows):
             if r["role"] in ("user", "assistant"):
                 messages.append({"role": r["role"], "content": r["content"]})
-        return messages
+        remaining_chars = max(0, self.settings.conversation_history_max_chars)
+        bounded_history: list[dict[str, Any]] = []
+        for message in reversed(messages):
+            if remaining_chars <= 0:
+                break
+            content = message["content"] or ""
+            if len(content) > remaining_chars:
+                if not bounded_history:
+                    content = content[-remaining_chars:]
+                else:
+                    break
+            bounded_history.append({"role": message["role"], "content": content})
+            remaining_chars -= len(content)
+        return list(reversed(bounded_history))
 
     def _save_turn_atomic(
         self,
@@ -190,10 +203,22 @@ class TwiggyGenieAgent:
             f"- {budget_note}"
         )
 
+    def _explicit_city_from_message(self, user_message: str) -> str | None:
+        """Return a catalog city only when exactly one is explicitly named."""
+        matches: dict[str, str] = {}
+        for city_record in self.commerce.get_available_cities():
+            city = city_record.get("city")
+            if isinstance(city, str) and re.search(
+                rf"(?<!\w){re.escape(city)}(?!\w)", user_message, re.IGNORECASE
+            ):
+                matches[city.casefold()] = city
+        return next(iter(matches.values())) if len(matches) == 1 else None
+
     def run_turn(self, session_id: str, user_message: str) -> dict[str, Any]:
         """Handle one user turn using Groq + the exact 8 shared MCP tools."""
         session = self.commerce.ensure_session(session_id)
         history = self._load_history(session_id)
+        explicit_city = self._explicit_city_from_message(user_message)
 
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": self._build_system_prompt(session)},
@@ -212,6 +237,7 @@ class TwiggyGenieAgent:
         missing_city_requested = False
         previewed_in_this_turn = False
         assistant_reply = ""
+        cached_tool_results: dict[str, dict[str, Any]] = {}
 
         # Server-derived confirmation flags — LLM can NEVER self-grant confirmation
         msg_confirms = _user_explicitly_confirmed(user_message)
@@ -246,6 +272,7 @@ class TwiggyGenieAgent:
                 ],
             }
             messages.append(assistant_tool_msg)
+            duplicate_only_iteration = bool(tool_calls)
 
             for tc in tool_calls:
                 raw_args = tc.function.arguments or "{}"
@@ -259,22 +286,41 @@ class TwiggyGenieAgent:
                 # Security gate: override LLM-claimed confirmation flags with server-verified user turn intent
                 exec_args = dict(parsed_args)
                 if tc.function.name == "search_restaurants":
-                    requested_city = exec_args.get("city")
-                    if not isinstance(requested_city, str) or not requested_city.strip():
-                        exec_args.pop("city", None)
-                if tc.function.name == "place_order":
-                    if previewed_in_this_turn:
-                        result = {
-                            "ok": False,
-                            "error_code": "confirmation_required",
-                            "error": "Cannot preview and place an order in the same turn. Present the preview and wait for explicit user confirmation.",
-                        }
+                    if explicit_city:
+                        exec_args["city"] = explicit_city
                     else:
-                        exec_args["user_confirmed"] = bool(msg_confirms)
-                        exec_args["high_value_reconfirmed"] = bool(msg_high_value_confirms)
-                        result = execute_shared_mcp_tool(self.commerce, session_id, tc.function.name, exec_args)
+                        requested_city = exec_args.get("city")
+                        if not isinstance(requested_city, str) or not requested_city.strip():
+                            exec_args.pop("city", None)
+                tool_signature = json.dumps(
+                    {"tool": tc.function.name, "arguments": exec_args},
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    default=str,
+                )
+                is_duplicate_search = (
+                    tc.function.name == "search_restaurants"
+                    and tool_signature in cached_tool_results
+                )
+                if is_duplicate_search:
+                    result = cached_tool_results[tool_signature]
                 else:
-                    result = execute_shared_mcp_tool(self.commerce, session_id, tc.function.name, exec_args)
+                    duplicate_only_iteration = False
+                    if tc.function.name == "place_order":
+                        if previewed_in_this_turn:
+                            result = {
+                                "ok": False,
+                                "error_code": "confirmation_required",
+                                "error": "Cannot preview and place an order in the same turn. Present the preview and wait for explicit user confirmation.",
+                            }
+                        else:
+                            exec_args["user_confirmed"] = bool(msg_confirms)
+                            exec_args["high_value_reconfirmed"] = bool(msg_high_value_confirms)
+                            result = execute_shared_mcp_tool(self.commerce, session_id, tc.function.name, exec_args)
+                    else:
+                        result = execute_shared_mcp_tool(self.commerce, session_id, tc.function.name, exec_args)
+                    if tc.function.name == "search_restaurants":
+                        cached_tool_results[tool_signature] = result
 
                 tool_trace.append(
                     {
@@ -377,6 +423,9 @@ class TwiggyGenieAgent:
                 )
             if missing_city_requested:
                 assistant_reply = "Which city would you like to order in?"
+                break
+            if duplicate_only_iteration:
+                assistant_reply = "I couldn't make progress on that search. Please clarify what you'd like to find."
                 break
         else:
             assistant_reply = (

@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -22,11 +23,13 @@ from groq import (
     RateLimitError,
 )
 
+import backend.agent as agent_module
 from backend.agent import _user_explicitly_confirmed, _user_high_value_reconfirmed
 from backend.commerce import CommerceService
 from backend.config import Settings
 from backend.db import get_connection
 from backend.llm.groq_client import GroqLLMClient
+from backend.mcp_server import execute_shared_mcp_tool as execute_mcp_tool
 from backend.main import create_app
 from backend.seed import seed_database
 
@@ -64,14 +67,18 @@ def _groq_response(status_code: int, headers: dict[str, str] | None = None) -> h
 
 def test_groq_error_status_mapping_and_retry_after_forwarding(tmp_path: Path):
     cases = [
-        (RateLimitError("rate limited", response=_groq_response(429, {"retry-after": "17"}), body=None), 429, "rate_limit_exceeded", "17"),
+        (RateLimitError("rate limited", response=_groq_response(429, {"retry-after": "864"}), body=None), 429, "rate_limit_exceeded", "864"),
+        (RateLimitError("rate limited", response=_groq_response(429, {"x-ratelimit-reset-requests": "864s"}), body=None), 429, "rate_limit_exceeded", "864"),
         (AuthenticationError("bad key", response=_groq_response(401), body=None), 401, "llm_auth_error", None),
         (PermissionDeniedError("forbidden", response=_groq_response(403), body=None), 403, "llm_permission_error", None),
         (APITimeoutError(request=httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions")), 504, "llm_timeout", None),
         (InternalServerError("boom", response=_groq_response(500), body=None), 502, "llm_upstream_error", None),
     ]
     for idx, (exc, expected_status, expected_code, expected_retry_after) in enumerate(cases):
+        calls = {"count": 0}
+
         def _raise(_exc=exc, **_kwargs):
+            calls["count"] += 1
             raise _exc
 
         app, _, _ = _make_app(tmp_path / f"case_{idx}", _raise)
@@ -82,6 +89,143 @@ def test_groq_error_status_mapping_and_retry_after_forwarding(tmp_path: Path):
             assert FAKE_SECRET not in resp.text
             if expected_retry_after is not None:
                 assert resp.headers.get("Retry-After") == expected_retry_after
+                assert resp.json()["detail"]["retry_after_seconds"] == int(expected_retry_after)
+                assert calls["count"] == 1
+
+
+def test_groq_retries_temporary_rate_limits_with_bounded_jitter(tmp_path: Path, monkeypatch):
+    calls = {"count": 0}
+    waits: list[float] = []
+
+    def _retry_then_succeed(**_kwargs):
+        calls["count"] += 1
+        if calls["count"] < 3:
+            raise RateLimitError("rate limited", response=_groq_response(429), body=None)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok", tool_calls=[]))])
+
+    app, _, _ = _make_app(tmp_path, _retry_then_succeed)
+    monkeypatch.setattr("backend.llm.groq_client.time.sleep", waits.append)
+    monkeypatch.setattr("backend.llm.groq_client.random.uniform", lambda low, high: high)
+
+    completion = app.state.agent.llm.create_chat_completion(messages=[])
+    assert completion.choices[0].message.content == "ok"
+    assert calls["count"] == 3
+    assert waits == [0.25, 0.5]
+    assert sum(waits) <= app.state.agent.llm.settings.groq_rate_limit_max_wait_seconds
+
+
+def test_official_sdk_automatic_retries_are_disabled(tmp_path: Path, monkeypatch):
+    app, _, _ = _make_app(tmp_path, lambda **_kwargs: None)
+    settings = app.state.agent.llm.settings
+    constructor_args = {}
+
+    class _FakeGroq:
+        def __init__(self, **kwargs):
+            constructor_args.update(kwargs)
+            self.chat = SimpleNamespace(
+                completions=SimpleNamespace(
+                    create=lambda **_request: SimpleNamespace(
+                        choices=[SimpleNamespace(message=SimpleNamespace(content="ok", tool_calls=[]))]
+                    )
+                )
+            )
+
+    monkeypatch.setattr("groq.Groq", _FakeGroq)
+    GroqLLMClient(settings=settings).create_chat_completion(messages=[])
+    assert constructor_args["max_retries"] == 0
+
+
+def test_groq_retry_exhaustion_and_quota_exhaustion_do_not_over_retry(tmp_path: Path, monkeypatch):
+    waits: list[float] = []
+    monkeypatch.setattr("backend.llm.groq_client.time.sleep", waits.append)
+    monkeypatch.setattr("backend.llm.groq_client.random.uniform", lambda low, high: high)
+    calls = {"count": 0}
+
+    def _always_rate_limited(**_kwargs):
+        calls["count"] += 1
+        raise RateLimitError("rate limited", response=_groq_response(429), body=None)
+
+    app, _, _ = _make_app(tmp_path / "temporary", _always_rate_limited)
+    with TestClient(app) as client:
+        response = client.post("/chat", json={"session_id": "retry-exhausted", "message": "Hello"})
+    assert response.status_code == 429
+    assert calls["count"] == app.state.agent.llm.settings.groq_rate_limit_max_retries + 1
+    assert sum(waits) <= app.state.agent.llm.settings.groq_rate_limit_max_wait_seconds
+    assert response.json()["detail"]["retry_after_seconds"] is None
+
+    quota_calls = {"count": 0}
+
+    def _quota_exhausted(**_kwargs):
+        quota_calls["count"] += 1
+        raise RateLimitError(
+            "quota exhausted",
+            response=_groq_response(429),
+            body={"error": {"code": "insufficient_quota", "message": "Quota exceeded."}},
+        )
+
+    quota_app, _, _ = _make_app(tmp_path / "quota", _quota_exhausted)
+    with TestClient(quota_app) as client:
+        quota_response = client.post("/chat", json={"session_id": "quota", "message": "Hello"})
+    assert quota_response.status_code == 429
+    assert quota_response.json()["detail"]["quota_exhausted"] is True
+    assert quota_calls["count"] == 1
+
+
+def test_agent_deduplicates_repeated_restaurant_searches(tmp_path: Path, monkeypatch):
+    request_count = {"count": 0}
+    search_count = {"count": 0}
+
+    def _tool_call(call_id: str):
+        return SimpleNamespace(
+            id=call_id,
+            function=SimpleNamespace(
+                name="search_restaurants", arguments=json.dumps({"city": "Hyderabad"})
+            ),
+        )
+
+    def _repeating_search(**_kwargs):
+        request_count["count"] += 1
+        if request_count["count"] == 1:
+            tool_calls = [_tool_call("search-1"), _tool_call("search-duplicate")]
+        else:
+            tool_calls = [_tool_call("search-repeat-next-round")]
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="", tool_calls=tool_calls))]
+        )
+
+    app, _, _ = _make_app(tmp_path, _repeating_search)
+    original_executor = execute_mcp_tool
+
+    def _count_searches(commerce, user_id, tool_name, arguments):
+        if tool_name == "search_restaurants":
+            search_count["count"] += 1
+        return original_executor(commerce, user_id, tool_name, arguments)
+
+    monkeypatch.setattr(agent_module, "execute_shared_mcp_tool", _count_searches)
+    with TestClient(app) as client:
+        token = client.post("/api/eval/token", json={"city": "Hyderabad"}).json()
+        response = client.post(
+            "/chat",
+            headers={"Authorization": f"Bearer {token['token']}"},
+            json={"session_id": "ignored", "message": "Find restaurants"},
+        )
+        assert client.get("/agent/tools").json()["count"] == 8
+
+    assert response.status_code == 200
+    assert search_count["count"] == 1
+    assert request_count["count"] == 2
+    assert "couldn't make progress" in response.json()["reply"]
+
+
+def test_agent_history_respects_configured_character_budget(tmp_path: Path):
+    app, commerce, _ = _make_app(tmp_path, lambda **_kwargs: None)
+    agent = app.state.agent
+    agent.settings = replace(agent.settings, conversation_history_max_chars=12)
+    commerce.ensure_session("bounded-history")
+    agent._save_turn_atomic("bounded-history", "u" * 10, [], "a" * 10)
+    history = agent._load_history("bounded-history")
+    assert sum(len(message["content"]) for message in history) <= 12
+    assert history[-1]["role"] == "assistant"
 
 
 # ---------------- FIX 2: Explicit Order Confirmation ---------------- #

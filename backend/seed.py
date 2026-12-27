@@ -11,10 +11,13 @@ Rules:
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 
 from backend.config import get_settings
 from backend.db import get_connection, init_db
+
+logger = logging.getLogger("twiggy_genie")
 
 
 def seed_database(dataset_dir: Path | None = None, db_path: Path | None = None) -> dict[str, int]:
@@ -25,10 +28,22 @@ def seed_database(dataset_dir: Path | None = None, db_path: Path | None = None) 
 
     restaurants_file = src / "restaurants.json"
     dishes_file = src / "dishes.json"
-    if not restaurants_file.is_file():
-        raise FileNotFoundError(f"Missing restaurants.json at {restaurants_file}")
-    if not dishes_file.is_file():
-        raise FileNotFoundError(f"Missing dishes.json at {dishes_file}")
+    file_status = {
+        "restaurants.json": restaurants_file.is_file(),
+        "dishes.json": dishes_file.is_file(),
+    }
+    logger.info(
+        "dataset_loading path=%s restaurants_file_exists=%s dishes_file_exists=%s database_path=%s",
+        src,
+        file_status["restaurants.json"],
+        file_status["dishes.json"],
+        target_db,
+    )
+    missing_files = [name for name, exists in file_status.items() if not exists]
+    if missing_files:
+        message = f"Required dataset file(s) missing from {src}: {', '.join(missing_files)}"
+        logger.error("dataset_load_failed path=%s missing_files=%s", src, ",".join(missing_files))
+        raise FileNotFoundError(message)
 
     with restaurants_file.open("r", encoding="utf-8") as f:
         restaurants = json.load(f)
@@ -129,6 +144,10 @@ def seed_database(dataset_dir: Path | None = None, db_path: Path | None = None) 
         restaurant_count = conn.execute("SELECT COUNT(*) FROM restaurants").fetchone()[0]
         dish_count = conn.execute("SELECT COUNT(*) FROM dishes").fetchone()[0]
         allergen_count = conn.execute("SELECT COUNT(*) FROM dish_allergens").fetchone()[0]
+        available_cities = [
+            row[0]
+            for row in conn.execute("SELECT DISTINCT city FROM restaurants ORDER BY city ASC").fetchall()
+        ]
         orphan_count = conn.execute(
             """
             SELECT COUNT(*) FROM dishes d
@@ -139,6 +158,17 @@ def seed_database(dataset_dir: Path | None = None, db_path: Path | None = None) 
 
     if orphan_count != 0:
         raise ValueError(f"Referential integrity check failed: {orphan_count} orphan dishes found.")
+
+    logger.info(
+        "dataset_loaded path=%s source_restaurant_records=%s source_dish_records=%s "
+        "restaurant_count=%s dish_count=%s available_cities=%s",
+        src,
+        len(restaurants),
+        len(dishes),
+        restaurant_count,
+        dish_count,
+        available_cities,
+    )
 
     return {
         "restaurants": int(restaurant_count),

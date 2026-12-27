@@ -210,6 +210,44 @@ def test_agent_asks_for_city_when_request_and_profile_have_none(tmp_path: Path):
     assert fake_sdk.calls == 1
 
 
+def test_agent_passes_explicit_message_city_when_groq_omits_city_argument(tmp_path: Path):
+    class _CityOmittingGroq:
+        def __init__(self):
+            self.calls = 0
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        def _create(self, **_kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                tc = SimpleNamespace(
+                    id="call_search_hyderabad",
+                    function=SimpleNamespace(
+                        name="search_restaurants", arguments=json.dumps({})
+                    ),
+                )
+                message = SimpleNamespace(content="", tool_calls=[tc])
+            else:
+                message = SimpleNamespace(content="Here are the restaurants.", tool_calls=[])
+            return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    fake_sdk = _CityOmittingGroq()
+    app, _ = _setup(tmp_path, fake_sdk)
+    with TestClient(app) as client:
+        tok = client.post("/api/eval/token", json={"diet": "veg", "allergens": []}).json()
+        resp = client.post(
+            "/chat",
+            headers={"Authorization": f"Bearer {tok['token']}"},
+            json={"session_id": "ignored", "message": "Find restaurants in Hyderabad"},
+        )
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["city_not_covered"] is None
+    assert body["recommendations"]["restaurants"]
+    assert all(r["city"] == "Hyderabad" for r in body["recommendations"]["restaurants"])
+    assert fake_sdk.calls == 2
+
+
 def test_agent_blocks_same_turn_or_unconfirmed_place_order(tmp_path: Path):
     class _SneakyGroq:
         def __init__(self):

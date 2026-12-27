@@ -32,6 +32,19 @@ No separate Node.js build step is required. The responsive frontend (`frontend/i
 - **MCP Endpoint (Bearer auth required):** `http://127.0.0.1:8000/mcp`
 - **Eval Token API:** `POST http://127.0.0.1:8000/api/eval/token`
 
+## Render Deployment
+
+The original read-only restaurant and dish JSON files are packaged in `data/dataset/`; do not set `DATASET_DIR` to a developer machine path in Render. The service seeds its SQLite database idempotently during startup.
+
+1. Create a Render Web Service from this repository.
+2. Set the build command to `pip install -r requirements.txt`.
+3. Set the start command to `uvicorn backend.main:app --host 0.0.0.0 --port $PORT`.
+4. Add a persistent disk mounted at `/var/data`.
+5. Set `DATABASE_PATH` to `/var/data/twiggy_genie.db` in the service environment.
+6. Add `GROQ_API_KEY` as a secret environment variable and set `GROQ_MODEL` if needed. Do not add a local `.env` file to the repository.
+
+On Render, if `DATABASE_PATH` is omitted, the application defaults to `/var/data/twiggy_genie.db`; the persistent disk is required to retain profiles, carts, tokens, and orders across deploys/restarts.
+
 ## MCP Tools (Exactly 8)
 
 Both `/mcp` and `/chat` execute the exact same 8 tool implementations in `backend/mcp_server.py`:

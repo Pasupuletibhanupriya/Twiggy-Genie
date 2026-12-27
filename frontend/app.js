@@ -51,6 +51,7 @@
     pendingPreview: null,
     pendingCartReplace: null,
     cartActionInFlight: false,
+    chatRequestPending: false,
     activeOrder: null,
     recentOrderIds: [],
     previewTimer: null,
@@ -119,7 +120,20 @@
       return "Our chat assistant is temporarily unavailable. You can still browse restaurants and order from Explore.";
     }
     if (code === "rate_limit_exceeded" || status === 429) {
-      return "Twiggy Genie is a little busy right now. Please try again in a moment, or browse Explore directly.";
+      if (err?.quotaExhausted) {
+        return "The chat assistant has reached its current usage limit. Please try again later, or browse Explore directly.";
+      }
+      const retrySeconds = Number(err?.retryAfterSeconds);
+      if (Number.isFinite(retrySeconds) && retrySeconds > 0) {
+        const totalSeconds = Math.ceil(retrySeconds);
+        const minutes = Math.floor(totalSeconds / 60);
+        const seconds = totalSeconds % 60;
+        const duration = minutes
+          ? `${minutes} minute${minutes === 1 ? "" : "s"}${seconds ? ` ${seconds} second${seconds === 1 ? "" : "s"}` : ""}`
+          : `${totalSeconds} second${totalSeconds === 1 ? "" : "s"}`;
+        return `The chat assistant is rate-limited. Please try again in about ${duration}, or browse Explore directly.`;
+      }
+      return "The chat assistant is rate-limited right now. Please wait a short while before trying again, or browse Explore directly.";
     }
     if (code === "llm_timeout" || status === 504) {
       return "That took a bit too long to respond. Please try sending your message again.";
@@ -259,13 +273,29 @@
       err.code = code;
       err.details = details;
       err.status = resp.status;
+      const retryAfter = Number(detail?.retry_after_seconds ?? resp.headers.get("Retry-After"));
+      err.retryAfterSeconds = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : null;
+      err.quotaExhausted = Boolean(detail?.quota_exhausted);
       throw err;
     }
     return data;
   }
 
   // ------------------------------------------------------------------ //
-  // Initialization & Events
+      if (err?.quotaExhausted) {
+        return "The chat assistant has reached its current usage limit. Please try again later, or browse Explore directly.";
+      }
+      const retrySeconds = Number(err?.retryAfterSeconds);
+      if (Number.isFinite(retrySeconds) && retrySeconds > 0) {
+        const totalSeconds = Math.ceil(retrySeconds);
+        const minutes = Math.floor(totalSeconds / 60);
+        const seconds = totalSeconds % 60;
+        const duration = minutes
+          ? `${minutes} minute${minutes === 1 ? "" : "s"}${seconds ? ` ${seconds} second${seconds === 1 ? "" : "s"}` : ""}`
+          : `${totalSeconds} second${totalSeconds === 1 ? "" : "s"}`;
+        return `The chat assistant is rate-limited. Please try again in about ${duration}, or browse Explore directly.`;
+      }
+      return "The chat assistant is rate-limited right now. Please wait a short while before trying again, or browse Explore directly.";
   // ------------------------------------------------------------------ //
   async function init() {
     bindEvents();
@@ -639,6 +669,7 @@
     if (state.sessionId !== reqSession) return null;
     state.profile = prof;
     renderProfile();
+    renderCityControls();
     return prof;
   }
 
@@ -1033,11 +1064,13 @@
 
   async function handleChatSubmit(e) {
     e.preventDefault();
+    if (state.chatRequestPending) return;
     const input = document.getElementById("chatInput");
     const sendBtn = document.getElementById("chatSendBtn");
     const text = input.value.trim();
     if (!text) return;
 
+    state.chatRequestPending = true;
     input.value = "";
     sendBtn.disabled = true;
     appendUserMessage(text);
@@ -1068,6 +1101,7 @@
       removeTypingIndicator();
       appendAssistantMessage({ reply: friendlyErrorMessage(err), isError: true });
     } finally {
+      state.chatRequestPending = false;
       sendBtn.disabled = false;
       input.focus();
     }
